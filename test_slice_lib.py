@@ -91,7 +91,7 @@ def _load_peaklist(path):
     fwhm = data[:, 4]
     X0   = data[:, 5]
     flux = data[:, 6]
-    flag = data[:, 11].astype(int) if data.shape[1] >= 12 else np.zeros(n, int)
+    flag = data[:, -1].astype(int) if data.shape[1] >= 12 else np.zeros(n, int)
     return n, wv, K, fwhm, X0, flux, flag
 
 
@@ -200,12 +200,12 @@ class TestReadFits:
 class TestExtractAperture:
     def test_circle_flag_ok(self, cube_ch3):
         _, _, _, flag = sl.extract_aperture(
-            cube_ch3, ('09:55:52.74', '69:40:45.89', 0.2))
+            cube_ch3, ('circle', '09:55:52.74', '69:40:45.89', 0.2))
         assert flag == 0
 
     def test_circle_no_nans_ch3(self, cube_ch3):
         s, _, _, _ = sl.extract_aperture(
-            cube_ch3, ('09:55:52.74', '69:40:45.89', 0.2))
+            cube_ch3, ('circle', '09:55:52.74', '69:40:45.89', 0.2))
         nan_frac = np.sum(np.isnan(s)) / len(s)
         assert nan_frac < 0.05, f'Too many NaN channels: {nan_frac:.1%}'
 
@@ -216,7 +216,7 @@ class TestExtractAperture:
         wv_ref, sp_ref = _load_xy(ref_path)
 
         s, _, _, _ = sl.extract_aperture(
-            cube_ch3, ('09:55:52.74', '69:40:45.89', 0.2))
+            cube_ch3, ('circle', '09:55:52.74', '69:40:45.89', 0.2))
         wv = cube_ch3['x'][2]
         valid = ~np.isnan(s)
         wv_py, sp_py = wv[valid], s[valid]
@@ -237,7 +237,7 @@ class TestExtractAperture:
     def test_bad_aperture_outside_cube(self, cube_ch3):
         """Aperture entirely outside cube should return flag -1."""
         s, _, _, flag = sl.extract_aperture(
-            cube_ch3, ('10:00:00.0', '70:00:00.0', 0.1))
+            cube_ch3, ('circle', '10:00:00.0', '70:00:00.0', 0.1))
         assert flag == -1, f'Expected flag -1 for empty aperture, got {flag}'
 
 
@@ -361,7 +361,7 @@ def _compare_to_matlab(pointing_idx, cube, tmpdir):
     ra, dec, rad, snr = _POINTINGS[pointing_idx]
     outbase = os.path.join(tmpdir, pk_name)
 
-    q = sl.cat_peaks(cube, outbase, pixco=(ra, dec, rad), snr=snr)
+    q = sl.cat_peaks(cube, outbase, pixco=('circle', ra, dec, rad), snr=snr)
 
     # Load reference
     n_ref, wv_ref, K_ref, fwhm_ref, X0_ref, flux_ref, flag_ref = _load_peaklist(ref_pk)
@@ -432,7 +432,7 @@ class TestCatPeaks:
         """All four output files should be created."""
         outbase = os.path.join(tmpdir_local, 'test_pk')
         sl.cat_peaks(cube_ch3, outbase,
-                     pixco=('09:55:52.74', '69:40:45.89', 0.2), snr=5)
+                     pixco=('circle', '09:55:52.74', '69:40:45.89', 0.2), snr=5)
         for suffix in ('-peaklist.txt', '_spec.txt', '_cont.txt', '_model.txt'):
             assert os.path.exists(outbase + suffix), f'Missing {suffix}'
 
@@ -440,7 +440,7 @@ class TestCatPeaks:
         """Peaklist header should contain cube name and region."""
         outbase = os.path.join(tmpdir_local, 'hdr_test')
         sl.cat_peaks(cube_ch3, outbase,
-                     pixco=('09:55:52.74', '69:40:45.89', 0.2), snr=5)
+                     pixco=('circle', '09:55:52.74', '69:40:45.89', 0.2), snr=5)
         with open(outbase + '-peaklist.txt') as f:
             lines = f.readlines()
         assert lines[0].startswith('% Cube:')
@@ -453,7 +453,7 @@ class TestCatPeaks:
         _skip_no_ref(ref_path)
         outbase = os.path.join(tmpdir_local, 'Nepk1')
         sl.cat_peaks(cube_ch3, outbase,
-                     pixco=('09:55:52.74', '69:40:45.89', 0.2), snr=5)
+                     pixco=('circle', '09:55:52.74', '69:40:45.89', 0.2), snr=5)
         wv_ref, sp_ref = _load_xy(ref_path)
         wv_py, sp_py = _load_xy(outbase + '_spec.txt')
         sp_interp = np.interp(wv_ref, wv_py, sp_py)
@@ -466,7 +466,7 @@ class TestCatPeaks:
         _skip_no_ref(ref_path)
         outbase = os.path.join(tmpdir_local, 'Nepk1')
         sl.cat_peaks(cube_ch3, outbase,
-                     pixco=('09:55:52.74', '69:40:45.89', 0.2), snr=5)
+                     pixco=('circle', '09:55:52.74', '69:40:45.89', 0.2), snr=5)
         wv_ref, cont_ref = _load_xy(ref_path)
         wv_py, cont_py = _load_xy(outbase + '_cont.txt')
         cont_interp = np.interp(wv_ref, wv_py, cont_py)
@@ -483,7 +483,7 @@ class TestRecomputeLines:
         """recompute_lines should reproduce the same peak wavelengths."""
         outbase = os.path.join(tmpdir_local, 'recomp')
         sl.cat_peaks(cube_ch3, outbase,
-                     pixco=('09:55:52.74', '69:40:45.89', 0.2), snr=5)
+                     pixco=('circle', '09:55:52.74', '69:40:45.89', 0.2), snr=5)
         _, wv_before, _, _, _, _, _ = _load_peaklist(outbase + '-peaklist.txt')
         sl.recompute_lines(outbase)
         _, wv_after, _, _, _, _, _ = _load_peaklist(outbase + '-peaklist.txt')
@@ -781,7 +781,7 @@ class TestNew09102026:
 
     def test_cat_peaks_linelist_filter(self, cube_ch3, tmpdir_local):
         """Only peaks within +/-0.05% of a listed wavelength are kept."""
-        pix = ('09:55:52.74', '69:40:45.89', 0.2)
+        pix = ('circle', '09:55:52.74', '69:40:45.89', 0.2)
         q_all = sl.cat_peaks(cube_ch3, os.path.join(tmpdir_local, 'all'), pixco=pix, snr=5)
         _, wv_all, _, _, _, _, _ = _load_peaklist(os.path.join(tmpdir_local, 'all-peaklist.txt'))
         assert len(wv_all) > 2
@@ -799,7 +799,7 @@ class TestNew09102026:
     def test_cat_peaks_zero_size_range(self, cube_ch3, tmpdir_local):
         with pytest.raises(ValueError):
             sl.cat_peaks(cube_ch3, os.path.join(tmpdir_local, 'z'),
-                         pixco=('09:55:52.74', '69:40:45.89', 0.2), snr=5,
+                         pixco=('circle', '09:55:52.74', '69:40:45.89', 0.2), snr=5,
                          nchunk=[14.3, 14.3])
 
     def test_line_id_demotes_oh(self, tmpdir_local):
@@ -838,7 +838,7 @@ class TestNew10222026:
     def test_peaklist_header_intensity(self, cube_ch3, tmpdir_local):
         """Peaklist columns are now labelled Intensity / eIntensity."""
         out = os.path.join(tmpdir_local, 'hdr')
-        sl.cat_peaks(cube_ch3, out, pixco=('09:55:52.74', '69:40:45.89', 0.2), snr=5)
+        sl.cat_peaks(cube_ch3, out, pixco=('circle', '09:55:52.74', '69:40:45.89', 0.2), snr=5)
         with open(out + '-peaklist.txt') as fp:
             lines = fp.readlines()
         assert 'Intensity(W/m2/sr)' in lines[2] and 'eIntensity' in lines[2]
@@ -1096,3 +1096,93 @@ def _run_all():
 
 if __name__ == '__main__':
     sys.exit(_run_all() or 0)
+
+
+# ---------------------------------------------------------------------------
+# 8e. 12012026 changes: aperture types, Omega, table input, aperture correction
+# ---------------------------------------------------------------------------
+
+class TestNew12012026:
+    _POS = ('09:55:52.74', '69:40:45.89')
+
+    def test_circle_omega(self, cube_ch3):
+        """Omega = sum of aperture weights x pixel area ~ pi r^2."""
+        s, mask, om, flag = sl.extract_aperture(cube_ch3, ('circle', *self._POS, 0.3))
+        assert flag == 0 and mask.shape == cube_ch3['data'].shape
+        expect = np.pi * (0.3 / 206264.806)**2
+        assert np.allclose(om, om[0])
+        assert om[0] == pytest.approx(expect, rel=0.02)
+
+    def test_cone_scales_with_wavelength(self, cube_ch3):
+        wv = cube_ch3['x'][2]
+        w0 = float(np.median(wv))
+        _, _, om, flag = sl.extract_aperture(cube_ch3, ('cone', *self._POS, 0.3, w0))
+        assert flag == 0
+        ratio = om[-1] / om[0]
+        assert ratio == pytest.approx((wv[-1] / wv[0])**2, rel=0.03)
+
+    def test_cone_equals_circle_at_reference(self, cube_ch3):
+        wv = cube_ch3['x'][2]
+        k = len(wv) // 2
+        sc, _, _, _ = sl.extract_aperture(cube_ch3, ('circle', *self._POS, 0.3))
+        so, _, _, _ = sl.extract_aperture(cube_ch3, ('cone', *self._POS, 0.3, wv[k]))
+        assert so[k] == pytest.approx(sc[k], rel=2e-3)
+
+    def test_all_and_pixel(self, cube_ch3):
+        d = cube_ch3['data']
+        s, mask, om, flag = sl.extract_aperture(cube_ch3, ('all',))
+        k = d.shape[2] // 2
+        assert s[k] == pytest.approx(np.nanmean(d[:, :, k]))
+        assert om[k] == pytest.approx(np.sum(np.isfinite(d[:, :, k]))
+                                      * np.deg2rad(cube_ch3['cdelt'][1])**2)
+        i, j = np.argwhere(np.isfinite(d[:, :, k]))[0]
+        s1, _, om1, _ = sl.extract_aperture(cube_ch3, ('pixel', [i], [j]))
+        assert s1[k] == d[i, j, k]
+        assert om1[k] == pytest.approx(np.deg2rad(cube_ch3['cdelt'][1])**2)
+
+    def test_pixel_errors(self, cube_ch3):
+        with pytest.raises(ValueError):
+            sl.extract_aperture(cube_ch3, ('pixel', [1, 2], [3]))
+        with pytest.raises(ValueError):
+            sl.extract_aperture(cube_ch3, ('pixel', [-1], [3]))
+        with pytest.raises(ValueError):
+            sl.extract_aperture(cube_ch3, (*self._POS, 0.2))   # old format
+
+    def test_peaklist_omega_column(self, cube_ch3, tmpdir_local):
+        out = os.path.join(tmpdir_local, 'om')
+        q = sl.cat_peaks(cube_ch3, out, pixco=('circle', *self._POS, 0.3), snr=5)
+        with open(out + '-peaklist.txt') as fp:
+            lines = fp.readlines()
+        assert 'Omega(sr)' in lines[2]
+        data = np.array([[float(v) for v in l.split()] for l in lines[3:]])
+        assert data.shape[1] == 13
+        np.testing.assert_allclose(data[:, 11], q['ster'], rtol=1e-3)
+        with open(out + '_spec.txt') as fp:   # no "{...}" line for circles
+            assert fp.readline().startswith('% ') and not fp.readline().startswith('%')
+
+    def test_table_ascii_and_fits(self, tmpdir_local):
+        wv = np.linspace(14.0, 14.6, 600)
+        rng = np.random.default_rng(1)
+        sp = 100 + 50 * np.exp(-(wv - 14.32)**2 / (2 * 0.002**2)) + rng.normal(0, 0.5, wv.size)
+        txt = os.path.join(tmpdir_local, 'spec.txt')
+        np.savetxt(txt, np.column_stack([np.zeros_like(wv), wv, sp]))
+        q = sl.cat_peaks(txt, os.path.join(tmpdir_local, 'ta'), ('table', 1, 2, 3), 5)
+        assert np.any(np.abs(q['X0'] - 14.32) < 1e-3)
+        assert np.all(np.isnan(q['ster']))
+        fn = os.path.join(tmpdir_local, 'spec.fits')
+        cols = fits.ColDefs([fits.Column(name='W', format='D', array=wv),
+                             fits.Column(name='F', format='D', array=sp)])
+        fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU.from_columns(cols)]).writeto(fn)
+        q2 = sl.cat_peaks(fn, os.path.join(tmpdir_local, 'tf'), ('table', 1, 1, 2), 5)
+        np.testing.assert_allclose(q2['X0'], q['X0'])
+        with open(os.path.join(tmpdir_local, 'tf-peaklist.txt')) as fp:
+            assert 'table 1,1,2' in fp.read()
+
+    def test_comp_ap_corr(self):
+        apc, wv, rad = sl.read_cal_table(8)
+        i = 1000
+        # spline through the tabulated points reproduces them
+        got = sl.comp_ap_corr(np.full(6, wv[i]), rad[:, i], 8)
+        np.testing.assert_allclose(got, apc[:, i], rtol=1e-10)
+        c = sl.comp_ap_corr([5.3, 24.3], [0.3, 0.5], 8)
+        assert np.all(c > 1)

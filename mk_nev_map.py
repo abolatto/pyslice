@@ -1,12 +1,13 @@
 # Created: 2026-10-22 00:00:00
-# Last Modified: 2026-10-22 00:00:00
-# Description: Python equivalent of mkNeVmap.m (matlab_slice_10222026).
+# Last Modified: 2026-12-01 00:00:00
+# Description: Python equivalent of mkNeVmap.m (JWST/mkNeVmap.m, 2026-12-01).
 #   [NeV] 14.32 um peak map of M82 with the seven sources, X-ray image with the
 #   MRS footprints, differential (aperture minus annulus) spectra of sources
 #   1-4 across the four MIRI channels, Gaussian fits to broadened lines in
 #   source 3, and the ULX X-1 ch4 spectrum.  Each Matlab %% cell is a function;
 #   run all or a subset from the command line.
-# Last Edit: Initial port of mkNeVmap.m
+# Last Edit: 12012026 update: radio kinematic centre, [ArII] map cell, larger
+#   source-3 apertures with MRS aperture correction, new aperture tuples
 
 import os
 import sys
@@ -20,7 +21,7 @@ from matplotlib.patches import Annulus, Circle
 from matplotlib.ticker import NullFormatter
 
 from slice_lib import (read_fits, sex2dec, make_map, diff_spec, cat_peaks,
-                       gaussfit)
+                       gaussfit, comp_ap_corr)
 
 # ---------------------------------------------------------------------------
 # Configuration – adjust paths as needed
@@ -55,6 +56,12 @@ DIST = 3.6e6   # pc
 R = np.array([[0.2, 0.2, 0.3, 0.4],
               [0.6, 0.6, 0.7, 0.85],
               [0.4, 0.4, 0.5, 0.6]])
+# Source 3 (brightest peak) uses larger apertures
+R3 = np.array([[0.3, 0.3, 0.4, 0.5],
+               [0.6, 0.6, 0.7, 0.85],
+               [0.4, 0.4, 0.5, 0.6]])
+# Aperture-correction table version (jwst_miri_apcorr_00xx.asdf) per channel
+TBV = [7, 5, 6, 4]
 
 LINELIST = np.array([5.057, 5.130, 5.342, 5.513, 5.611, 5.910, 6.109, 6.113, 6.294,
                      6.638, 6.912, 6.988, 7.355, 7.462, 7.505, 7.5104, 7.6527, 8.0258,
@@ -85,11 +92,13 @@ LAB4 = ['[PIII]', '[FeII]', '[SIII]', '[FeIII]', '[NeV]', '[OIV]', 'FeII']
 # Per-source settings of the differential spectra and multi-channel figures.
 # panels: (lines, labels, dir, ylim, spoff, dfoff, vfraclab) per channel
 SOURCES = {
-    3: dict(vlsr=230, fac=1.0004, linelist=LINELIST, chans=[1, 2, 3, 4], panels=[
-        (LINES1, LAB1, [1, 0, 0, 1, 0, 0, -1, 1, -1, 1, 0, 0, 0], [4000, 5e4], 5000, 4800, 0.4),
-        (LINES2, LAB2, [1, 1, 0, 1, 1, 1, 0, 0], [6000, 20000], 5000, 6400, 0.4),
-        (LINES3, LAB3, [-1, 0, 1, -1, 0, 1, 1, 0, -1], [8e3, 2e5], 5000, 0.95e4, 0.5),
-        (LINES4, LAB4, [0, 1, 0, 0, 1, 1, 0], [1.8e4, 1e5], 5000, 2e4, 0.4)]),
+    # source 3: larger apertures (R3) and aperture-corrected center spectrum
+    3: dict(vlsr=230, fac=1.0004, linelist=LINELIST, chans=[1, 2, 3, 4], R=R3,
+            apcorr=True, panels=[
+        (LINES1, LAB1, [1, 0, 0, 1, 0, 0, -1, -1, -1, 1, 0, 0, 0], [4000, 5e4], 5000, 5000, 0.4),
+        (LINES2, LAB2, [1, 1, 0, 1, 1, 1, 0, 0], [7000, 31000], 5000, 7600, 0.4),
+        (LINES3, LAB3, [-1, 0, 1, -1, 0, 1, 1, 0, -1], [10e3, 2e5], 5000, 1.2e4, 0.5),
+        (LINES4, LAB4, [0, 1, 0, 0, 1, 1, 0], [2.5e4, 2e5], 5000, 3e4, 0.4)]),
     1: dict(vlsr=110, fac=1.0, linelist=LINELIST, chans=[1, 2, 3, 4], panels=[
         (LINES1, LAB1, [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], [4000, 2e5], 5000, 5500, 0.29),
         (LINES2, LAB2, [1, 0, 0, 0, 0, 0, 0, 0], [6000, 40000], 5000, 7400, 0.4),
@@ -196,6 +205,8 @@ def nev_map_figure():
         sp.set_linewidth(2)
 
     ax.plot(*_xy('09:55:52.3', '69:40:46.1'), '+w', markersize=16, mew=1.5)
+    # radio kinematic centre
+    ax.plot(*_xy('09:55:51.922', '69:40:47.35'), 'xw', markersize=16, mew=1.5)
     L = 200 / DIST * 180 * 3600 / np.pi
     ax.plot([15, 15 - L], [-8, -8], '-w', linewidth=3)
     ax.text(15 - L / 2, -7.9, '200 pc', ha='center', va='bottom', color='w', fontsize=16)
@@ -206,6 +217,50 @@ def nev_map_figure():
     ax.add_patch(Circle((14.5, -6), bm, color='w', ec='none'))
     ax.text(14, -6, 'Resolution', color='w', va='center', fontsize=16)
     fig.savefig(_out('NeV-peakSNR.png'), dpi=100, facecolor='w', bbox_inches='tight')
+    plt.close(fig)
+    return maps
+
+
+# ---------------------------------------------------------------------------
+# %% ArII image
+# ---------------------------------------------------------------------------
+
+def arii_figure(map_nev=None):
+    """[ArII] 6.99 um map (Matlab plots map.gm2) with [NeV] SNR contours.
+    ArII-NeV.png (Matlab does not save this figure)."""
+    cube3 = CUBE.replace('?', '3')
+    if map_nev is None:
+        # Matlab reuses mapNeV from the NeV cell; rebuild it if not given
+        map_nev = make_map(cube3, _out('NeV14.3-M82v2'),
+                           [14.27, 14.317, 14.3435, 14.355], 3, [14.3185, 14.3440],
+                           'reject4')
+        map_nev['peak'][56, 66] = np.nan
+    x_nev, y_nev = _offsets(read_fits(cube3, 'head xten1'))
+    cube1 = CUBE.replace('?', '1')
+    maps = make_map(cube1, _out('ArII6.99-M82v2'), [6.96, 6.98, 7, 7.01], 1,
+                    [6.981, 6.998], 'reject4')
+    cc = read_fits(cube1, 'head xten1')
+    x, y = _offsets(cc)
+    kk = maps['gm2'].copy()
+    kk[kk == 0] = np.nan
+
+    fig = plt.figure(figsize=(10, 5.2))
+    ax = fig.add_axes([0.03, 0.09, 0.9, 0.9])
+    ax.set_facecolor([0.4] * 3)
+    im = ax.pcolormesh(x, y, kk.T, shading='nearest')
+    ax.contour(x_nev, y_nev, (map_nev['peak'] / map_nev['rms']).T, [6, 10, 15],
+               colors='w')
+    cb = fig.colorbar(im, ax=ax)
+    # Matlab labels this 'Peak Intensity (MJy/sr)', but gm2 is the Gaussian sigma
+    cb.set_label(r'[ArII] Gaussian $\sigma$ ($\mu$m)', fontsize=18)
+    ax.set_xlabel('R.A. Offset (arcsec)', fontsize=16)
+    ax.set_ylabel('Dec. Offset (arcsec)', fontsize=16)
+    ax.tick_params(labelsize=16, width=2)
+    ax.set_xlim(np.max(x), np.min(x))
+    ax.set_aspect('equal')
+    for sp in ax.spines.values():
+        sp.set_linewidth(2)
+    fig.savefig(_out('ArII-NeV.png'), dpi=100, facecolor='w', bbox_inches='tight')
     plt.close(fig)
     return maps
 
@@ -259,9 +314,16 @@ def xray_figure():
 def diff_spectra(src):
     """Differential spectra of a source in its channels; returns {ch: dss}."""
     cfg = SOURCES[src]
-    return {ch: diff_spec(CUBE, PKA, ch, src, R, cfg['linelist'] * cfg['fac'],
-                          cfg['vlsr'], outdir=OUT_DIR)
-            for ch in cfg['chans']}
+    rr = cfg.get('R', R)
+    dss = {}
+    for ch in cfg['chans']:
+        dss[ch] = diff_spec(CUBE, PKA, ch, src, rr, cfg['linelist'] * cfg['fac'],
+                            cfg['vlsr'], outdir=OUT_DIR)
+        if cfg.get('apcorr'):
+            # aperture-correct the spectrum of the center (column 3)
+            apc = comp_ap_corr(dss[ch][:, 0], rr[0, ch - 1], TBV[ch - 1])
+            dss[ch][:, 2] = dss[ch][:, 2] * apc
+    return dss
 
 
 def plot_spec(fig, nplt, sp, lines, linelab, dirs, ylim, spoff, dfoff, vfraclab):
@@ -390,7 +452,7 @@ def broad_line_fits(dss):
 def ulx_spectrum():
     """ch4 spectrum of ULX X-1 and [OIV] brightness/flux/luminosity.  ULX-1-spec.png"""
     cube = read_fits(CUBE.replace('?', '4'), 'xten1')
-    q = cat_peaks(cube, _out('ULX-1'), pixco=('09:55:50.102', '69:40:46.9', 0.4),
+    q = cat_peaks(cube, _out('ULX-1'), pixco=('circle', '09:55:50.102', '69:40:46.9', 0.4),
                   snr=1, linelist=LINELIST4)
     print(f"Brightness of [OIV]: {q['area'][6]:0.2g} +/- {q['earea'][6]:0.2g} W/m2/sr ")
     b2f = np.pi * (R[0, 3] / 3600 * np.pi / 180)**2
@@ -399,7 +461,7 @@ def ulx_spectrum():
     f2l = 4 * np.pi * (3.6e6 * 3.09e16)**2 / 3.83e26
     print(f"Luminosity for [OIV] (no ap corr): {q['area'][6]*b2f*f2l:0.2g} +/- "
           f"{q['earea'][6]*b2f*f2l:0.2g} Lsun ")
-    cat_peaks(cube, _out('ULX-1-bg'), pixco=('09:55:50.43', '69:40:47.646', 0.4),
+    cat_peaks(cube, _out('ULX-1-bg'), pixco=('circle', '09:55:50.43', '69:40:47.646', 0.4),
               snr=1, linelist=LINELIST4)
     sp = np.loadtxt(_out('ULX-1_spec.txt'), comments='%')
 
@@ -426,7 +488,7 @@ def ulx_spectrum():
     return q
 
 
-SECTIONS = ['nev', 'xray', 'src3', 'broad', 'stitched', 'src1', 'src2', 'src4', 'ulx']
+SECTIONS = ['nev', 'arii', 'xray', 'src3', 'broad', 'stitched', 'src1', 'src2', 'src4', 'ulx']
 
 
 def run(sections=SECTIONS):
@@ -434,6 +496,8 @@ def run(sections=SECTIONS):
     res = {}
     if 'nev' in sections:
         res['map'] = nev_map_figure()
+    if 'arii' in sections:
+        res['arii'] = arii_figure(res.get('map'))
     if 'xray' in sections:
         xray_figure()
     for src in (3, 1, 2, 4):

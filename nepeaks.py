@@ -67,7 +67,7 @@ def run(ch='ch3'):
     for (ra, dec), pk_name, snr in zip(PKA, PK_NAMES, SNRS):
         out_base = os.path.join(OUT_DIR, pk_name)
         print(f'\n=== {pk_name}  ({ra}, {dec}, r=0.2") ===')
-        results[pk_name] = cat_peaks(cube, out_base, pixco=(ra, dec, 0.2), snr=snr)
+        results[pk_name] = cat_peaks(cube, out_base, pixco=('circle', ra, dec, 0.2), snr=snr)
 
     return results
 
@@ -147,7 +147,7 @@ def run_ch2_linelist(sources=None):
         ra, dec = PKA[n - 1]
         name = os.path.join(OUT_DIR, f'Nepk{n}-ch2')
         print(f'\n=== Nepk{n}-ch2 ===')
-        cat_peaks(cube, name, pixco=(ra, dec, 0.2), snr=snr, linelist=LINELIST * fac)
+        cat_peaks(cube, name, pixco=('circle', ra, dec, 0.2), snr=snr, linelist=LINELIST * fac)
         if tol is not None:
             keep_lines(name, LINELIST * fac, tol)
         line_id(name, vlsr)

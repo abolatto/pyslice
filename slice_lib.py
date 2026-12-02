@@ -171,7 +171,7 @@ def read_fits(fname, options=''):
         Space-separated flags.  Key options:
           'head'    – return header info only, skip data read
           'xtenN'  – read HDU extension N (default 0 = PRIMARY; use 1 for SCI)
-          'nowcs'  – skip WCS array computation (default: compute if string passed)
+          'nowcs'  – skip WCS array computation (default: compute)
           'noabs'  – produce relative pixel coordinates, not absolute world coords
           'verbose' – print progress messages
 
@@ -196,11 +196,8 @@ def read_fits(fname, options=''):
         return fname
 
     head_only = 'head' in options
-    # Matlab default when a string option is passed: compute WCS unless 'nowcs'
-    if options:
-        do_wcs = 'nowcs' not in options
-    else:
-        do_wcs = False
+    # Matlab rfits (12012026): compute WCS unless 'nowcs'
+    do_wcs = 'nowcs' not in options
     no_abs = 'noabs' in options
     verbose = 'verbose' in options
 
@@ -415,116 +412,127 @@ def aperture_weights(x, y, xc, yc, psize, rad):
 
 def extract_aperture(r, pixco):
     """
-    Extract a spectrum from a FITS cube dict over a specified region.
+    Extract a spectrum from a FITS cube dict over a specified aperture.
+    Port of Matlab extractAperture.m (matlab_slice_12012026).
 
     Parameters
     ----------
     r : dict
         FITS cube dict from read_fits.
-    pixco : various
-        Extraction region specification (matching Matlab catPeaks convention):
-          [row, col]           – single pixel (0-based integer indices)
-          [[row,...],[col,...]]– list of pixels to median-average
-          scalar               – average entire cube
-          {'RA', 'Dec', rad}   – circular aperture; RA/Dec sexagesimal strings
-                                 or decimal degrees; rad in arcsec
-          (float, float, float)– circular aperture with decimal RA, Dec, rad
+    pixco : tuple/list whose first element names the aperture type:
+        ('all',)                       – mean spectrum over all non-NaN pixels
+        ('pixel', cols, rows)          – mean over the pixels data[cols, rows]
+                                         (0-based indices into the first and
+                                         second cube axes; cols and rows must
+                                         have equal lengths; as in Matlab the
+                                         block cols x rows is averaged)
+        ('circle', 'ra', 'dec', rad)   – circular aperture of radius rad
+                                         (arcsec); ra 'hh:mm:ss.s', dec
+                                         'dd:mm:ss.s' (decimal degrees accepted)
+        ('cone', 'ra', 'dec', rad, wv) – conical aperture: radius rad at
+                                         wavelength wv (um), scaling as lambda
 
     Returns
     -------
-    s      : 1-D spectrum (nz,)
-    region : string describing the extraction region
-    mask   : 2-D weight/mask array (nx, ny)
-    flag   : 0 = OK; -1 = all NaN; -2 = >5% NaN channels
+    s     : 1-D spectrum (nz,)
+    mask  : 3-D weight/mask array (nx, ny, nz)
+    Omega : 1-D solid angle of the aperture per channel (sr)
+    flag  : 0 = OK; -1 = all NaN; -2 = >5% NaN channels
     """
+    if not (isinstance(pixco, (list, tuple)) and len(pixco) > 0
+            and isinstance(pixco[0], str)):
+        raise ValueError("pixco must be a tuple starting with 'all', 'pixel', "
+                         "'circle' or 'cone'")
     data = r['data']  # (nx, ny, nz)
     nx, ny, nz = data.shape
-    mask = np.zeros((nx, ny))
-    flag = 0
+    pix_omega = np.deg2rad(r['cdelt'][1])**2     # area of a pixel in sr
+    mask = np.zeros((nx, ny, nz))
+    kind = pixco[0]
+    b = len(pixco)
 
-    # --- single pixel ---
-    if (isinstance(pixco, (list, np.ndarray))
-            and np.ndim(pixco) == 1
-            and len(pixco) == 2
-            and not isinstance(pixco[0], str)):
-        row, col = int(pixco[0]), int(pixco[1])
-        s = data[row, col, :]
-        mask[row, col] = 1
-        region = 'pixel'
+    if kind == 'all':
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            s = np.nanmean(data, axis=(0, 1))
+        mask = (~np.isnan(data)).astype(float)
+        Omega = mask.sum(axis=(0, 1)) * pix_omega
+        return s, mask, Omega, 0
 
-    # --- list of pixels ---
-    elif (isinstance(pixco, np.ndarray) and pixco.ndim == 2
-          and pixco.shape[0] == 2 and pixco.shape[1] > 1):
-        rows = pixco[0, :].astype(int)
-        cols = pixco[1, :].astype(int)
-        s = np.nanmedian(data[rows, cols, :], axis=0)
-        mask[rows, cols] = 1
-        region = 'list'
+    if kind == 'pixel':
+        cols = np.atleast_1d(np.round(np.asarray(pixco[1], dtype=float))).astype(int)
+        rows = np.atleast_1d(np.round(np.asarray(pixco[2], dtype=float))).astype(int)
+        if len(cols) != len(rows):
+            raise ValueError('Mismatched lengths for rows and columns for pixel '
+                             'extraction')
+        if np.any(cols >= nx) or np.any(rows >= ny):
+            raise ValueError('Pixel indices outside array size')
+        if np.any(cols < 0) or np.any(rows < 0):
+            raise ValueError('Pixel indices have to be 0 or larger')
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore', RuntimeWarning)
+            s = np.nanmean(data[np.ix_(cols, rows)], axis=(0, 1))
+        mask[np.ix_(cols, rows)] = 1
+        Omega = np.full(nz, len(cols) * pix_omega)   # sloppy but OK (as Matlab)
+        return s, mask, Omega, 0
 
-    # --- average entire cube ---
-    elif np.isscalar(pixco) or (isinstance(pixco, np.ndarray)
-                                 and pixco.size == 1):
-        s = np.nanmedian(data.reshape(-1, nz), axis=0)
-        mask[:] = 1
-        region = 'all'
-
-    # --- circular aperture ---
-    elif (isinstance(pixco, (list, tuple)) and len(pixco) == 3):
-        p0, p1, rad = pixco[0], pixco[1], float(pixco[2])
-
-        if isinstance(p0, str):
-            rac = _sex2dec_ra(p0)
-            dec = _sex2dec_dec(p1)
-        else:
-            rac, dec = float(p0), float(p1)
-
-        if 'wcs1' not in r or 'wcs2' not in r:
-            raise ValueError('wcs1/wcs2 not in cube dict – load with read_fits '
-                             'using a string option (e.g. "xten1") to trigger WCS')
-
-        # Offsets in arcsec; wcs1/wcs2 have shape (ny, nx) → transpose to (nx, ny)
-        cos_dec = np.cos(np.deg2rad(r['crval'][1]))
-        xx = ((r['wcs1'] - rac) * cos_dec * 3600).T   # (nx, ny)
-        yy = ((r['wcs2'] - dec) * 3600).T              # (nx, ny)
-        psize_arcsec = abs(r['cdelt'][1]) * 3600       # pixel size in arcsec
-
-        weight = aperture_weights(xx, yy, 0.0, 0.0, psize_arcsec, rad)
-        sw = weight / np.nansum(weight)
-
-        s = np.zeros(nz)
-        ck = np.zeros(nz)
-        for k in range(nz):
-            plane = data[:, :, k]          # (nx, ny)
-            pw = plane * sw
-            valid_sw = sw.copy()
-            valid_sw[np.isnan(plane)] = 0.0
-            ck[k] = np.nansum(valid_sw)
-            s[k] = np.nansum(pw)
-            if s[k] == 0:
-                s[k] = np.nan
-            if ck[k] < 0.25:
-                s[k] = np.nan
-            else:
-                s[k] /= ck[k]
-
-        if np.all(np.isnan(s)):
-            print('Aperture is empty (probably outside the cube)')
-            return s, 'circle', weight, -1
-        if np.sum(np.isnan(s)) / len(s) > 0.05:
-            print('A lot of NaNs in the spectrum (close to an edge)')
-            return s, 'circle', weight, -2
-
-        mask = weight
-        region = 'circle'
+    if kind == 'circle':
+        if b != 4:
+            raise ValueError('Incorrect number of parameters for circular aperture')
+        p0, p1, rad, wv = pixco[1], pixco[2], float(pixco[3]), 0.0
+    elif kind == 'cone':
+        if b != 5:
+            raise ValueError('Incorrect number of parameters for cone aperture')
+        p0, p1, rad, wv = pixco[1], pixco[2], float(pixco[3]), float(pixco[4])
     else:
-        raise ValueError('Unsupported pixco format')
+        raise ValueError(f'Unknown aperture type {kind!r}')
+    if isinstance(p0, str):
+        rac = _sex2dec_ra(p0)
+        dec = _sex2dec_dec(p1)
+    else:
+        rac, dec = float(p0), float(p1)
 
+    if 'wcs1' not in r or 'wcs2' not in r:
+        raise ValueError('wcs1/wcs2 not in cube dict – load with read_fits '
+                         'without the "nowcs" option')
+
+    # Offsets in arcsec; wcs1/wcs2 have shape (ny, nx) → transpose to (nx, ny)
+    cos_dec = np.cos(np.deg2rad(r['crval'][1]))
+    xx = ((r['wcs1'] - rac) * cos_dec * 3600).T   # (nx, ny)
+    yy = ((r['wcs2'] - dec) * 3600).T              # (nx, ny)
+    psize_arcsec = r['cdelt'][1] * 3600            # pixel size in arcsec
+    wave = r['x'][2]
+
+    s = np.zeros(nz)
+    ck = np.zeros(nz)
+    Omega = np.zeros(nz)
+    for k in range(nz):
+        radius = rad * wave[k] / wv if wv > 0 else rad
+        if wv > 0 or k == 0:      # recompute weights every plane only for a cone
+            weight = aperture_weights(xx, yy, 0.0, 0.0, psize_arcsec, radius)
+            sw = weight / np.sum(weight)
+        plane = data[:, :, k]
+        valid_sw = np.where(np.isnan(plane), 0.0, sw)
+        ck[k] = np.sum(valid_sw)        # effective fraction of the aperture used
+        s[k] = np.nansum(plane * sw)
+        if s[k] == 0:
+            s[k] = np.nan
+        if ck[k] < 0.25:                # at least 25% of valid pixels
+            s[k] = np.nan
+        else:
+            s[k] /= ck[k]
+        Omega[k] = np.sum(weight) * pix_omega
+        mask[:, :, k] = weight
+
+    # Matlab tests these inside the channel loop (so its flag -1 is never
+    # reached); here they are evaluated once on the full spectrum.
+    flag = 0
     if np.all(np.isnan(s)):
+        print('Aperture is empty (probably outside the cube)')
         flag = -1
     elif np.sum(np.isnan(s)) / len(s) > 0.05:
+        print('A lot of NaNs in the spectrum (close to an edge)')
         flag = -2
-
-    return s, region, mask, flag
+    return s, mask, Omega, flag
 
 
 # ---------------------------------------------------------------------------
@@ -1044,37 +1052,51 @@ def fit_lines(wv, spec, peaks):
 # Main cataloguing function
 # ---------------------------------------------------------------------------
 
-def _read_table_spectrum(fname, ext):
+def _read_table_spectrum(fname, ext, wcol, scol):
     """
-    Read a spectrum from the ext-th binary-table extension of a FITS file,
-    mirroring Matlab fitsread(fname,'binarytable',ext) as used in catPeaks:
-    wavelength from column 1, spectrum from column 4.
+    Read a spectrum from a table, as the 'table' aperture of Matlab catPeaks:
+      * fname containing '.fits': the ext-th binary-table extension (counted
+        like Matlab fitsread(fname,'binarytable',ext)); wavelength from column
+        wcol and spectrum from column scol (1-based column numbers).
+      * fname containing '.txt' or '.dat': an ASCII table (comment lines
+        starting with '%' or '#'); ext is ignored.
 
     Returns (r, s) where r is a minimal rfits-like dict (x[2], bunit) and s
     the spectrum.
     """
     if not isinstance(fname, str):
-        raise ValueError("pixco=('table', N) requires fname to be a filename.")
-    with fits.open(fname) as hdulist:
-        tabs = [h for h in hdulist if isinstance(h, fits.BinTableHDU)]
-        if ext < 1 or ext > len(tabs):
-            raise ValueError(f'{fname} has {len(tabs)} binary table(s); '
-                             f'extension {ext} requested.')
-        tab = tabs[ext - 1]
-        wv = np.asarray(tab.data.field(0), dtype=float).ravel()
-        s = np.asarray(tab.data.field(3), dtype=float).ravel()
-        bunit = tab.header.get('TUNIT4', '')
+        raise ValueError("pixco=('table', ext, wcol, scol) requires fname to be "
+                         "a filename.")
+    if '.fits' in fname:
+        with fits.open(fname) as hdulist:
+            bunit = hdulist[0].header.get('BUNIT', '')
+            tabs = [h for h in hdulist if isinstance(h, fits.BinTableHDU)]
+            if ext < 1 or ext > len(tabs):
+                raise ValueError(f'{fname} has {len(tabs)} binary table(s); '
+                                 f'extension {ext} requested.')
+            tab = tabs[ext - 1]
+            wv = np.asarray(tab.data.field(wcol - 1), dtype=float).ravel()
+            s = np.asarray(tab.data.field(scol - 1), dtype=float).ravel()
+            if not bunit:     # Python only: fall back on the column unit
+                bunit = tab.header.get(f'TUNIT{scol}', '')
+    elif '.txt' in fname or '.dat' in fname:
+        u = np.loadtxt(fname, comments=('%', '#'), ndmin=2)
+        wv = u[:, wcol - 1].astype(float)
+        s = u[:, scol - 1].astype(float)
+        bunit = ''
+    else:
+        raise ValueError('Type of table file is neither .fits nor .txt nor .dat')
     r = {'x': [None, None, wv], 'bunit': bunit}
     return r, s
 
 
-def cat_peaks(fname, outname, pixco=0, snr=5, linelist=None, nchunk=1):
+def cat_peaks(fname, outname, pixco=('all',), snr=5, linelist=None, nchunk=1):
     """
     Create a catalog of significant Gaussian peaks for a spectrum extracted
-    from a JWST datacube.
+    from a JWST datacube (or read from a table).
 
-    Mirrors Matlab catPeaks.m.  Writes four text files:
-      {outname}-peaklist.txt  – Gaussian fit results
+    Mirrors Matlab catPeaks.m (matlab_slice_12012026).  Writes four text files:
+      {outname}-peaklist.txt  – Gaussian fit results (incl. aperture Omega, sr)
       {outname}_spec.txt      – raw spectrum
       {outname}_cont.txt      – pseudo-continuum
       {outname}_model.txt     – Gaussian model (continuum excluded)
@@ -1084,10 +1106,18 @@ def cat_peaks(fname, outname, pixco=0, snr=5, linelist=None, nchunk=1):
     ----------
     fname   : str or dict – FITS filename or pre-loaded rfits dict
     outname : str – base name for output files (may include path)
-    pixco   : extraction region (see extract_aperture); default 0 = whole cube.
-              If ('table', N), fname is opened as a FITS binary table using
-              the N-th binary-table extension: column 1 is the wavelength and
-              column 4 the spectrum (fname must then be a filename).
+    pixco   : aperture, a tuple whose first element is the type:
+                ('all',)                        – mean over all non-NaN pixels
+                ('pixel', cols, rows)           – mean over those pixels
+                                                  (0-based indices)
+                ('circle', 'ra', 'dec', rad)    – circular aperture, rad arcsec
+                ('cone', 'ra', 'dec', rad, wv)  – radius rad at wavelength wv
+                                                  (um), proportional to lambda
+                ('table', ext, wcol, scol)      – fname is a table: a '.fits'
+                    file (ext-th binary table) or a '.txt'/'.dat' ASCII file
+                    (ext ignored); wcol/scol are the 1-based columns holding
+                    the wavelength (um) and the intensity.
+              See extract_aperture.  Default ('all',).
     snr     : minimum S/N for peak detection (default 5)
     linelist: optional approximate wavelengths (um) of the acceptable lines
               (default None = accept all peaks).  Detected peaks are kept
@@ -1100,22 +1130,33 @@ def cat_peaks(fname, outname, pixco=0, snr=5, linelist=None, nchunk=1):
 
     Returns
     -------
-    q : dict with Gaussian fit results (same fields as fit_lines output)
+    q : dict with Gaussian fit results (same fields as fit_lines output, plus
+        'ster', the aperture solid angle in sr at each peak; NaN for tables)
         q['flag'] is set to the extraction flag if extraction failed.
     """
-    # A 2-element list ('table', N) means fname is a FITS binary table
-    # (e.g. a 1-D extracted spectrum): wavelength from column 1, flux from column 4
-    is_table = (isinstance(pixco, (list, tuple)) and len(pixco) == 2
-                and isinstance(pixco[0], str) and pixco[0] == 'table')
-
-    if is_table:
-        r, s = _read_table_spectrum(fname, int(pixco[1]))
-        region = 'table'
-    elif isinstance(fname, str):
-        r = read_fits(fname, 'xten1')
+    if not (isinstance(pixco, (list, tuple)) and len(pixco) > 0
+            and isinstance(pixco[0], str)):
+        raise ValueError('Aperture is not of type table, pixel, circle, cone, '
+                         'or all')
+    kind = pixco[0]
+    if kind == 'table':
+        if len(pixco) != 4:
+            raise ValueError("Table aperture must be ('table', ext, wcol, scol)")
+        r, s = _read_table_spectrum(fname, int(pixco[1]), int(pixco[2]),
+                                    int(pixco[3]))
+        Omega = np.full(len(s), np.nan)
+    elif kind in ('pixel', 'circle', 'cone', 'all'):
+        if isinstance(fname, str):
+            r = read_fits(fname, 'xten1')
+        else:
+            r = fname
+            fname = r.get('_fname', 'datacube')
+        s, _, Omega, flag = extract_aperture(r, pixco)
+        if flag != 0:
+            return {'flag': flag}
     else:
-        r = fname
-        fname = r.get('_fname', 'datacube')
+        raise ValueError('Aperture is not of type table, pixel, circle, cone, '
+                         'or all')
 
     if not isinstance(nchunk, (list, np.ndarray)):
         nchunk_val = int(nchunk)
@@ -1126,11 +1167,6 @@ def cat_peaks(fname, outname, pixco=0, snr=5, linelist=None, nchunk=1):
 
     # Threshold scale: divide by 1.5 to convert Gaussian sigma to MAD
     snr_scaled = snr / 1.5
-
-    if not is_table:
-        s, region, mask, flag = extract_aperture(r, pixco)
-        if flag != 0:
-            return {'flag': flag}
 
     wv_all = r['x'][2]
     valid = ~np.isnan(s)
@@ -1241,68 +1277,85 @@ def cat_peaks(fname, outname, pixco=0, snr=5, linelist=None, nchunk=1):
     pp_total = np.vstack(pp_all) if pp_all else np.zeros((0, 2))
     np_total = len(pp_total)
 
-    # Build region string for header
-    if isinstance(pixco, (list, tuple)) and len(pixco) == 3 and isinstance(pixco[0], str):
-        region_hdr = f'circle {pixco[0]},{pixco[1]},{float(pixco[2]):f}'
-    elif region == 'pixel':
-        region_hdr = f'pixel {int(pixco[0])}, {int(pixco[1])}'
-    elif region == 'all':
+    # Region string for header
+    if kind == 'pixel':
+        region_hdr = ('pixel ' + ''.join(f'{int(round(v))} ' for v in np.atleast_1d(pixco[1]))
+                      + '\n%              '
+                      + ''.join(f'{int(round(v))} ' for v in np.atleast_1d(pixco[2])))
+    elif kind == 'circle':
+        region_hdr = f'circle {pixco[1]},{pixco[2]},{float(pixco[3]):f}'
+    elif kind == 'cone':   # Matlab also labels the cone as "circle"
+        region_hdr = (f'circle {pixco[1]},{pixco[2]},{float(pixco[3]):f},'
+                      f'{float(pixco[4]):f}')
+    elif kind == 'all':
         region_hdr = 'all'
     else:
-        region_hdr = region
+        region_hdr = f'table {int(pixco[1])},{int(pixco[2])},{int(pixco[3])}'
 
     # Write peaklist
     s2f = np.sqrt(np.log(256))      # sigma-to-FWHM factor
+    q_combined['ster'] = np.full(np_total, np.nan)
     with open(f'{outname}-peaklist.txt', 'w') as fp:
         fp.write(f'% Cube: {os.path.basename(str(fname))}\n')
         fp.write(f'% Region: {region_hdr}\n')
         fp.write('% num wave(um) peak(MJy/sr) GaussK(MJy/sr) GaussFWHM(um) '
                  'GaussX(um) Intensity(W/m2/sr) eGaussK eGaussS eGaussX '
-                 'eIntensity flag\n')
+                 'eIntensity Omega(sr) flag \n')
         print('% num wave(um) peak(MJy/sr) GaussK(MJy/sr) GaussFWHM(um) '
               'R(dlam/lam) GaussX(um) Intensity(W/m2/sr) eGaussK eGaussS '
-              'eGaussX eIntensity flag')
+              'eGaussX eIntensity Omega(sr) flag ')
         for i in range(np_total):
             q_combined['S'][i] = abs(q_combined['S'][i])
+            q_combined['ster'][i] = np.interp(pp_total[i, 0], wv_all, Omega,
+                                              left=np.nan, right=np.nan)
             K, S, X0 = q_combined['K'][i], q_combined['S'][i], q_combined['X0'][i]
             area, earea = q_combined['area'][i], q_combined['earea'][i]
             eK, eS, eX0 = q_combined['eK'][i], q_combined['eS'][i], q_combined['eX0'][i]
+            ster = q_combined['ster'][i]
             flg = q_combined['flag'][i]
             fp.write(
                 f'{i+1:3d} {pp_total[i,0]:8.4f} {pp_total[i,1]:12.4f} '
                 f'{K:12.4f} {S*s2f:12.4f} {X0:8.4f} {area:12.4g} '
-                f'{eK:8.4g} {eS*s2f:8.4g} {eX0:8.4g} {earea:8.4g} {flg:2d}\n'
+                f'{eK:8.4g} {eS*s2f:8.4g} {eX0:8.4g} {earea:8.4g} '
+                f'{ster:8.4g} {flg:2d}\n'
             )
             with np.errstate(divide='ignore'):
                 R_val = np.float64(X0) / (S * s2f)
             # flagged fits go to stderr, as in Matlab (fprintf to fid 2)
             print(f'{i+1:3d} {pp_total[i,0]:8.4f} {pp_total[i,1]:12.4f} '
-                  f'{K:12.4f} {S*s2f:12.4f} {R_val:8.0f} {X0:12.4f} '
+                  f'{K:12.4f} {S*s2f:12.4f} {R_val:8.4f} {X0:12.4g} '
                   f'{area:8.4g} {eK:8.4g} {eS*s2f:8.4g} {eX0:8.4g} '
-                  f'{earea:8.4g} {flg:2d}',
+                  f'{earea:8.4g} {ster:8.4g} {flg:2d}',
                   file=sys.stderr if flg > 0 else sys.stdout)
+
+    # Matlab writes a "{...}" line in the spectrum headers only for a
+    # 3-element pixco (i.e. 'pixel'); circle/cone/table/all get none.
+    pix_line = None
+    if kind == 'pixel':
+        pix_line = (f"% {{'pixel',{np.atleast_1d(pixco[1]).tolist()},"
+                    f"{np.atleast_1d(pixco[2]).tolist()}}}\n")
 
     # Write spectrum
     with open(f'{outname}_spec.txt', 'w') as fp:
         fp.write(f'% {os.path.basename(str(fname))}\n')
-        if isinstance(pixco, (list, tuple)) and len(pixco) == 3:
-            fp.write(f"% {{'{pixco[0]}','{pixco[1]}',{float(pixco[2]):e}}}\n")
+        if pix_line:
+            fp.write(pix_line)
         for wvi, yi in zip(x, y):
             fp.write(f'{wvi:8.5f}  {yi:8.5e}\n')
 
     # Write continuum
     with open(f'{outname}_cont.txt', 'w') as fp:
         fp.write(f'% {os.path.basename(str(fname))}\n')
-        if isinstance(pixco, (list, tuple)) and len(pixco) == 3:
-            fp.write(f"% {{'{pixco[0]}','{pixco[1]}',{float(pixco[2]):e}}}\n")
+        if pix_line:
+            fp.write(pix_line)
         for wvi, ci in zip(x, cont_combined):
             fp.write(f'{wvi:8.5f}  {ci:8.5e}\n')
 
     # Write model
     with open(f'{outname}_model.txt', 'w') as fp:
         fp.write(f'% {os.path.basename(str(fname))}\n')
-        if isinstance(pixco, (list, tuple)) and len(pixco) == 3:
-            fp.write(f"% {{'{pixco[0]}','{pixco[1]}',{float(pixco[2]):e}}}\n")
+        if pix_line:
+            fp.write(pix_line)
         for wvi, mi in zip(x, ymo_combined):
             fp.write(f'{wvi:8.5f}  {mi:8.5e}\n')
 
@@ -1335,7 +1388,7 @@ def do_lines(fname, pixco, lwave):
     else:
         r = fname
 
-    s, region, mask, flag = extract_aperture(r, pixco)
+    s, mask, Omega, flag = extract_aperture(r, pixco)
     if flag != 0:
         return {'flag': flag}, None, None, None, None
 
@@ -1712,7 +1765,12 @@ def _write_peaklist(fname, headers, data):
     with open(fname, 'w') as fp:
         for h in headers:
             fp.write(h + '\n')
-        if data.shape[1] >= 12:
+        if data.shape[1] >= 13:
+            fmt = ('{:3d} {:8.4f} {:12.4f} {:12.4f} {:8.4f} {:8.4f} '
+                   '{:8.4g} {:8.4g} {:8.4g} {:8.4g} {:8.4g} {:8.4g} {:2d}\n')
+            for row in data:
+                fp.write(fmt.format(int(row[0]), *row[1:12], int(row[12])))
+        elif data.shape[1] >= 12:
             fmt = ('{:3d} {:8.4f} {:12.4f} {:12.4f} {:8.4f} {:8.4f} '
                    '{:8.4g} {:8.4g} {:8.4g} {:8.4g} {:8.4g} {:2d}\n')
             for row in data:
@@ -1749,7 +1807,8 @@ def recompute_lines(file):
 
     s2f = np.sqrt(np.log(256))
     n = len(q['K'])
-    new_data = np.zeros((n, 12))
+    has_omega = data.shape[1] >= 13       # 12012026 peaklists carry Omega(sr)
+    new_data = np.zeros((n, 13 if has_omega else 12))
     new_data[:, 0] = data[:n, 0]
     new_data[:, 1] = data[:n, 1]
     new_data[:, 2] = data[:n, 2]
@@ -1761,7 +1820,11 @@ def recompute_lines(file):
     new_data[:, 8] = q['eS'] * s2f
     new_data[:, 9] = q['eX0']
     new_data[:, 10] = q['earea']
-    new_data[:, 11] = q['flag']
+    if has_omega:
+        new_data[:, 11] = data[:n, 11]
+        new_data[:, 12] = q['flag']
+    else:
+        new_data[:, 11] = q['flag']
 
     _write_peaklist(fname, headers, new_data)
 
@@ -1865,7 +1928,7 @@ def _parse_csv_catalog(fname):
     cat['LineName'] = df[name_col].astype(str).str.strip().tolist()
     cat['RestValue'] = pd.to_numeric(df[rv_col], errors='coerce').values
     if 'transition' in df.columns:
-        cat['transition'] = df['transition'].astype(str).str.strip().tolist()
+        cat['transition'] = df['transition'].fillna('').astype(str).str.strip().tolist()
     return cat
 
 
@@ -1879,7 +1942,8 @@ def _parse_pdr4all(fname):
     cat = {}
     cat['LineName'] = df['LineName'].astype(str).str.strip().tolist()
     cat['RestValue'] = pd.to_numeric(df['RestValue'], errors='coerce').values
-    cat['transition'] = df['transition'].astype(str).str.strip().tolist()
+    # blank transitions (e.g. PAH) are read as NaN: keep them empty, as Matlab
+    cat['transition'] = df['transition'].fillna('').astype(str).str.strip().tolist()
     ok = np.isfinite(cat['RestValue'])
     cat['LineName'] = [cat['LineName'][i] for i in range(len(ok)) if ok[i]]
     cat['transition'] = [cat['transition'][i] for i in range(len(ok)) if ok[i]]
@@ -2052,7 +2116,7 @@ def line_id(linefile, vlsr, R=250, outname=None, catdir=None):
                 for k in hit_idx:
                     if 'transition' in cat:
                         name = (cat['LineName'][k].replace(' ', '')
-                                + ' ' + cat['transition'][k])
+                                + ' ' + cat['transition'][k]).rstrip()
                     else:
                         name = cat['LineName'][k]
                     matches.append({
@@ -2309,6 +2373,62 @@ def read_model(file):
 # Differential spectrum  (new in 10222026)
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# MRS aperture correction  (Matlab compApCorr.m / readCalTable.m)
+# ---------------------------------------------------------------------------
+
+_APCORR_CACHE = {}
+
+
+def read_cal_table(calver=8, caldir=None):
+    """
+    Read the MIRI MRS aperture-correction table jwst_miri_apcorr_00xx.asdf
+    (Matlab readCalTable.m).  The files ship next to slice_lib.py.
+
+    Returns (apc, wv, rad): apc and rad are (nrad, nwave) arrays, wv (nwave,).
+    """
+    import asdf
+    caldir = caldir or _CATDIR
+    key = (int(calver), caldir)
+    if key not in _APCORR_CACHE:
+        fn = os.path.join(caldir, f'jwst_miri_apcorr_00{int(calver):02d}.asdf')
+        with asdf.open(fn) as af:
+            t = af.tree['apcorr_table']
+            apc = np.array(t['apcorr'], dtype=float)
+            wv = np.array(t['wavelength'], dtype=float)
+            rad = np.array(t['radius'], dtype=float)
+        _APCORR_CACHE[key] = (apc, wv, rad)
+    return _APCORR_CACHE[key]
+
+
+def comp_ap_corr(w, R, calver=8, caldir=None):
+    """
+    Aperture correction for a circular aperture (port of compApCorr.m).
+
+    w      : wavelengths (um)
+    R      : aperture radius (arcsec), scalar or array the same size as w
+    calver : calibration file version, jwst_miri_apcorr_00xx.asdf (default 8)
+
+    For each w the table column at the nearest tabulated wavelength is
+    interpolated in radius with a not-a-knot cubic spline (Matlab
+    interp1(...,'spline'), extrapolating if needed).
+    Returns apcor, an array the same size as w.
+    """
+    w = np.atleast_1d(np.asarray(w, dtype=float))
+    R = np.asarray(R, dtype=float)
+    if R.size == 1:
+        R = np.full(w.shape, float(R))
+    apc, wv, rad = read_cal_table(calver, caldir)
+    apcor = np.zeros(w.shape)
+    ixs = np.array([int(np.argmin(np.abs(wv - wi))) for wi in w])
+    for ix in np.unique(ixs):
+        sel = ixs == ix
+        cs = interpolate.CubicSpline(rad[:, ix], apc[:, ix], bc_type='not-a-knot',
+                                     extrapolate=True)
+        apcor[sel] = cs(R[sel])
+    return apcor
+
+
 def _match_lengths(u, ref):
     """Interpolate the spectrum u (cols wave, value) onto the wavelengths of ref."""
     out = ref.copy()
@@ -2351,9 +2471,9 @@ def diff_spec(cuben, pka, ch, src, R, linelist, vlsr, outdir=''):
     R1 = R[1, ch - 1]   # inner radius of annulus
     R2 = R[2, ch - 1]   # outer radius of annulus
     ra, dec = pka[src - 1][0], pka[src - 1][1]
-    cat_peaks(cube, name, pixco=(ra, dec, Ro), snr=1, linelist=linelist)
-    cat_peaks(cube, namebg1, pixco=(ra, dec, R1), snr=10)
-    cat_peaks(cube, namebg2, pixco=(ra, dec, R2), snr=10)
+    cat_peaks(cube, name, pixco=('circle', ra, dec, Ro), snr=1, linelist=linelist)
+    cat_peaks(cube, namebg1, pixco=('circle', ra, dec, R1), snr=10)
+    cat_peaks(cube, namebg2, pixco=('circle', ra, dec, R2), snr=10)
     u1 = np.loadtxt(namebg1 + '_spec.txt', comments='%')   # produced by cat_peaks
     u2 = np.loadtxt(namebg2 + '_spec.txt', comments='%')
     u3 = np.loadtxt(name + '_spec.txt', comments='%')
